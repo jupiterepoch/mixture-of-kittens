@@ -40,14 +40,15 @@ struct globals {
     }
 };
 
+template <bool INCLUDE_SHARED>
 static __device__ __forceinline__ void fwd_epilogue_kernel(const globals &g) {
     constexpr int TOKENS_PER_CTA = globals::TOKENS_PER_CTA;
     using compute_group = group<config::NUM_WARPS>;
 
     const int tid = threadIdx.x;
     const int topk = g.topk_weights.cols();
-    const int num_tokens_per_stage = topk + 1;
-    const int col_blocks = (g.y_shared.cols() + globals::Nb - 1) / globals::Nb;
+    const int num_tokens_per_stage = topk + int(INCLUDE_SHARED);
+    const int col_blocks = (g.output.cols() + globals::Nb - 1) / globals::Nb;
     const int col_block_idx = blockIdx.x % col_blocks;
     const int first_token_idx = blockIdx.x / col_blocks * TOKENS_PER_CTA;
 
@@ -70,10 +71,14 @@ static __device__ __forceinline__ void fwd_epilogue_kernel(const globals &g) {
     #pragma unroll
     for (int stage = 0; stage < TOKENS_PER_CTA; ++stage) {
         const int token_idx = first_token_idx + stage;
-        if (tid == 0)
-            tma::load_async(token_vecs[stage * num_tokens_per_stage], g.y_shared, {token_idx, col_block_idx}, inputs_arrived[stage]);
-        else if (tid < num_tokens_per_stage)
-            tma::load_async(token_vecs[stage * num_tokens_per_stage + tid], g.combine_buffer, {token_idx * topk + tid - 1, col_block_idx}, inputs_arrived[stage]);
+        if constexpr (INCLUDE_SHARED) {
+            if (tid == 0)
+                tma::load_async(token_vecs[stage * num_tokens_per_stage], g.y_shared, {token_idx, col_block_idx}, inputs_arrived[stage]);
+            else if (tid < num_tokens_per_stage)
+                tma::load_async(token_vecs[stage * num_tokens_per_stage + tid], g.combine_buffer, {token_idx * topk + tid - 1, col_block_idx}, inputs_arrived[stage]);
+        } else if (tid < num_tokens_per_stage) {
+            tma::load_async(token_vecs[stage * num_tokens_per_stage + tid], g.combine_buffer, {token_idx * topk + tid, col_block_idx}, inputs_arrived[stage]);
+        }
     }
 
     #pragma unroll
@@ -82,8 +87,9 @@ static __device__ __forceinline__ void fwd_epilogue_kernel(const globals &g) {
         rv_fl<globals::Nb / config::NUM_WARPS> accumulator, term;
         wait(inputs_arrived[stage], 0);
         compute_group::load(accumulator, stage_vecs[0]);
-        for (int k = 0; k < topk; ++k) {
-            compute_group::load(term, stage_vecs[1 + k]);
+        compute_group::mul(accumulator, accumulator, INCLUDE_SHARED ? 1.0f : weights[stage * topk]);
+        for (int k = int(!INCLUDE_SHARED); k < topk; ++k) {
+            compute_group::load(term, stage_vecs[int(INCLUDE_SHARED) + k]);
             compute_group::mul(term, term, weights[stage * topk + k]);
             compute_group::add(accumulator, accumulator, term);
         }
@@ -106,7 +112,25 @@ static __host__ at::Tensor fwd_epilogue_entrypoint(
         .topk_weights = kittens::py::tensor_to_gl<globals::weight_gl>(topk_weights),
         .output = kittens::py::tensor_to_gl<globals::activation_gl>(output)
     };
-    kittens::py::launch_kernel<config, globals, fwd_epilogue_kernel>(g);
+    kittens::py::launch_kernel<config, globals, fwd_epilogue_kernel<true>>(g);
+    return output;
+}
+
+static __host__ at::Tensor fwd_epilogue_routed_entrypoint(
+    const at::Tensor &combine_buffer,
+    const at::Tensor &topk_weights
+) {
+    at::Tensor output = at::empty(
+        {topk_weights.size(0), combine_buffer.size(1)}, combine_buffer.options());
+    globals g {
+        // The routed-only specialization never reads y_shared. Reusing output here
+        // supplies the output dimensions without allocating a dummy shared tensor.
+        .y_shared = kittens::py::tensor_to_gl<globals::activation_gl>(output),
+        .combine_buffer = kittens::py::tensor_to_gl<globals::activation_gl>(combine_buffer),
+        .topk_weights = kittens::py::tensor_to_gl<globals::weight_gl>(topk_weights),
+        .output = kittens::py::tensor_to_gl<globals::activation_gl>(output)
+    };
+    kittens::py::launch_kernel<config, globals, fwd_epilogue_kernel<false>>(g);
     return output;
 }
 
@@ -137,13 +161,14 @@ struct globals {
     __host__ inline int dynamic_shared_memory() const { return (d_x_routed_buffer.rows() / d_x_shared.rows() + 1) * sizeof(token_vec) + 1024; }
 };
 
+template <bool INCLUDE_SHARED>
 static __device__ __forceinline__ void bwd_epilogue_kernel(const globals &g) {
     using compute_group = group<config::NUM_WARPS>;
 
     const int tid = threadIdx.x;
     const int topk = g.d_x_routed_buffer.rows() / g.d_x_shared.rows();
-    const int num_vecs = topk + 1;
-    const int col_blocks = (g.d_x_shared.cols() + globals::Nb - 1) / globals::Nb;
+    const int num_vecs = topk + int(INCLUDE_SHARED);
+    const int col_blocks = (g.d_x.cols() + globals::Nb - 1) / globals::Nb;
     const int token_idx = blockIdx.x / col_blocks;
     const int col_block_idx = blockIdx.x % col_blocks;
 
@@ -157,16 +182,20 @@ static __device__ __forceinline__ void bwd_epilogue_kernel(const globals &g) {
     }
     __syncthreads();
 
-    if (tid == 0)
-        tma::load_async(token_vecs[0], g.d_x_shared, {token_idx, col_block_idx}, inputs_arrived);
-    else if (tid < num_vecs)
-        tma::load_async(token_vecs[tid], g.d_x_routed_buffer, {token_idx * topk + tid - 1, col_block_idx}, inputs_arrived);
+    if constexpr (INCLUDE_SHARED) {
+        if (tid == 0)
+            tma::load_async(token_vecs[0], g.d_x_shared, {token_idx, col_block_idx}, inputs_arrived);
+        else if (tid < num_vecs)
+            tma::load_async(token_vecs[tid], g.d_x_routed_buffer, {token_idx * topk + tid - 1, col_block_idx}, inputs_arrived);
+    } else if (tid < num_vecs) {
+        tma::load_async(token_vecs[tid], g.d_x_routed_buffer, {token_idx * topk + tid, col_block_idx}, inputs_arrived);
+    }
 
     rv_fl<globals::Nb / config::NUM_WARPS> accumulator, term;
     wait(inputs_arrived, 0);
     compute_group::load(accumulator, token_vecs[0]);
-    for (int k = 0; k < topk; ++k) {
-        compute_group::load(term, token_vecs[1 + k]);
+    for (int k = int(!INCLUDE_SHARED); k < topk; ++k) {
+        compute_group::load(term, token_vecs[int(INCLUDE_SHARED) + k]);
         compute_group::add(accumulator, accumulator, term);
     }
     compute_group::store(token_vecs[0], accumulator);
@@ -182,7 +211,23 @@ static __host__ at::Tensor bwd_epilogue_entrypoint(const at::Tensor &d_x_shared,
         .d_x_routed_buffer = kittens::py::tensor_to_gl<globals::activation_gl>(d_x_routed_buffer),
         .d_x = kittens::py::tensor_to_gl<globals::activation_gl>(d_x)
     };
-    kittens::py::launch_kernel<config, globals, bwd_epilogue_kernel>(g);
+    kittens::py::launch_kernel<config, globals, bwd_epilogue_kernel<true>>(g);
+    return d_x;
+}
+
+static __host__ at::Tensor bwd_epilogue_routed_entrypoint(
+    const at::Tensor &d_x_routed_buffer,
+    int64_t num_local_tokens
+) {
+    at::Tensor d_x = at::empty(
+        {num_local_tokens, d_x_routed_buffer.size(1)}, d_x_routed_buffer.options());
+    globals g {
+        // The routed-only specialization never reads d_x_shared.
+        .d_x_shared = kittens::py::tensor_to_gl<globals::activation_gl>(d_x),
+        .d_x_routed_buffer = kittens::py::tensor_to_gl<globals::activation_gl>(d_x_routed_buffer),
+        .d_x = kittens::py::tensor_to_gl<globals::activation_gl>(d_x)
+    };
+    kittens::py::launch_kernel<config, globals, bwd_epilogue_kernel<false>>(g);
     return d_x;
 }
 

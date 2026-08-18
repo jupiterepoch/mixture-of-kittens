@@ -6,9 +6,11 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
+from . import _C
 from .ops import (
     all_gather_top_experts,
     barrier_all,
+    bwd_epilogue_routed,
     bwd_epilogue,
     dispatch_mlp_swiglu_combine_bwd_mxfp8,
     dispatch_mlp_swiglu_combine_bwd_bf16,
@@ -17,6 +19,7 @@ from .ops import (
     dispatch_mlp_swiglu_combine_fwd_mxfp8,
     dispatch_mlp_swiglu_combine_fwd_bf16,
     fwd_epilogue,
+    fwd_epilogue_routed,
     schedule,
 )
 
@@ -47,6 +50,16 @@ class MoKForwardContext:
     up_shared: torch.Tensor
     up_routed: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     hidden_shared: torch.Tensor
+    hidden_routed: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+@dataclass(frozen=True, slots=True)
+class MoKRoutedForwardContext:
+    """Routed intermediates required by :func:`backward_routed`."""
+
+    x_routed: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    gate_routed: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    up_routed: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     hidden_routed: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
@@ -89,6 +102,7 @@ class MoKWorkspace:
 
 
 _WORKSPACE_CACHE: dict[tuple[str, int, int, int, int, int], MoKWorkspace] = {}
+_SHARED_PLACEHOLDER_CACHE: dict[tuple, tuple[torch.Tensor, ...]] = {}
 
 
 def validate_workspace_args(
@@ -344,6 +358,7 @@ def clear_workspace_cache() -> None:
                     workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
         torch.cuda.synchronize(workspace.device)
     _WORKSPACE_CACHE.clear()
+    _SHARED_PLACEHOLDER_CACHE.clear()
 
 
 def build_schedule(
@@ -510,7 +525,6 @@ def forward(
     workspace.router_weight_buffer.copy_(router_weights)
     barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
                 workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
-
     if isinstance(routed_gate_weights, tuple):
         routed_gate_weights_fp8, routed_gate_weights_sc = routed_gate_weights
         routed_up_weights_fp8, routed_up_weights_sc = routed_up_weights
@@ -566,6 +580,334 @@ def forward(
                 workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
     output = fwd_epilogue(y_shared, workspace.combine_buffer, workspace.router_weight_buffer)
     return output, forward_context
+
+
+def _shared_placeholders(
+    x: torch.Tensor,
+    hidden_size: int,
+    intermediate_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns correctly shaped shared weights that the routed-only kernel never reads.
+
+    The megakernel validates and builds TMA descriptors for the shared weight tensors even
+    when ``has_shared`` is false, so they must carry the real shapes.  They are cached per
+    (device, dtype, shape) because they are identical for every layer of a model.
+
+    Inputs:
+        x:                 bfloat16 [num_local_tokens, hidden_size]
+        hidden_size:       int
+        intermediate_size: int
+
+    Outputs:
+        w_shared_gate: bfloat16 [intermediate_size, hidden_size]
+        w_shared_up:   bfloat16 [intermediate_size, hidden_size]
+        w_shared_down: bfloat16 [hidden_size, intermediate_size]
+    """
+    key = (x.device, x.dtype, hidden_size, intermediate_size)
+    cached = _SHARED_PLACEHOLDER_CACHE.get(key)
+    if cached is None:
+        gate = torch.zeros(intermediate_size, hidden_size, dtype=x.dtype, device=x.device)
+        cached = (gate, gate, torch.zeros(hidden_size, intermediate_size, dtype=x.dtype, device=x.device))
+        _SHARED_PLACEHOLDER_CACHE[key] = cached
+    return cached
+
+
+def _shared_activation_placeholders(
+    x: torch.Tensor,
+    hidden_size: int,
+    intermediate_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns the one-row shared activation placeholders the routed backward expects."""
+    key = (x.device, x.dtype, hidden_size, intermediate_size, "act")
+    cached = _SHARED_PLACEHOLDER_CACHE.get(key)
+    if cached is None:
+        cached = (
+            torch.zeros(1, hidden_size, dtype=x.dtype, device=x.device),
+            torch.zeros(1, intermediate_size, dtype=x.dtype, device=x.device),
+        )
+        _SHARED_PLACEHOLDER_CACHE[key] = cached
+    return cached
+
+
+def _routed_intermediate_size(routed_gate_weights) -> int:
+    weights = routed_gate_weights[0] if isinstance(routed_gate_weights, tuple) else routed_gate_weights
+    if weights.ndim != 3:
+        raise ValueError("routed gate weights must have shape (num_local_experts, intermediate_size, hidden_size)")
+    return int(weights.shape[1])
+
+
+def _check_routed_precision(routed_gate_weights, routed_up_weights, routed_down_weights) -> bool:
+    is_mxfp8 = isinstance(routed_gate_weights, tuple)
+    if is_mxfp8 != isinstance(routed_up_weights, tuple) or is_mxfp8 != isinstance(routed_down_weights, tuple):
+        raise TypeError("all routed weights must use the same precision representation")
+    return is_mxfp8
+
+
+def forward_routed(
+    config: MoKConfig,
+    workspace: MoKWorkspace,
+    schedule: MoKSchedule,
+    x: torch.Tensor,
+    router_weights: torch.Tensor,
+    routed_gate_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    routed_up_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    routed_down_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    swiglu_limit: float | None = None,
+) -> tuple[torch.Tensor, MoKRoutedForwardContext]:
+    """Runs the forward megakernel with every shared-expert task skipped.
+
+    The routed weight layouts are identical to :func:`forward`.  The output contains only
+    the router-weighted routed experts, so a caller may add a model-specific shared branch
+    (for example Qwen's learned sigmoid-gated shared expert) in its ordinary PyTorch graph.
+
+    Inputs:
+        config:              MoKConfig
+        workspace:           MoKWorkspace
+        schedule:            MoKSchedule
+        x:                   bfloat16 [num_local_tokens, hidden_size]
+        router_weights:      float32 [num_local_tokens, topk]
+        routed_gate_weights: bfloat16 [num_local_experts, intermediate_size, hidden_size] or MXFP8 data/scale tuple
+        routed_up_weights:   bfloat16 [num_local_experts, intermediate_size, hidden_size] or MXFP8 data/scale tuple
+        routed_down_weights: bfloat16 [num_local_experts, hidden_size, intermediate_size] or MXFP8 data/scale tuple
+        swiglu_limit:        float | None
+
+    Outputs:
+        output:          bfloat16 [num_local_tokens, hidden_size]
+        forward_context: MoKRoutedForwardContext
+    """
+    validate_inputs(config, workspace, schedule, x, router_weights)
+    is_mxfp8 = _check_routed_precision(routed_gate_weights, routed_up_weights, routed_down_weights)
+    hidden_size = workspace.hidden_size
+    intermediate_size = _routed_intermediate_size(routed_gate_weights)
+    w_shared_gate, w_shared_up, w_shared_down = _shared_placeholders(x, hidden_size, intermediate_size)
+
+    workspace.x_buffer.copy_(x)
+    workspace.router_weight_buffer.copy_(router_weights)
+    barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
+                workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
+
+    if is_mxfp8:
+        if any(len(weights) != 2 for weights in (routed_gate_weights, routed_up_weights, routed_down_weights)):
+            raise ValueError("MXFP8 routed forward weights must be data/scale pairs")
+        routed_gate_weights_fp8, routed_gate_weights_sc = routed_gate_weights
+        routed_up_weights_fp8, routed_up_weights_sc = routed_up_weights
+        routed_down_weights_fp8, routed_down_weights_sc = routed_down_weights
+        (x_fp8_t_routed, x_sc_t_routed,
+         _gate_shared, gate_fp8_routed, gate_sc_routed,
+         _up_shared, up_fp8_routed, up_sc_routed,
+         _hidden_shared, hidden_fp8_t_routed, hidden_sc_t_routed,
+         _y_shared, _y_routed) = dispatch_mlp_swiglu_combine_fwd_mxfp8(
+            workspace.x_buffer, workspace.x_buffer_ptrs,
+            workspace.combine_buffer, workspace.combine_buffer_ptrs,
+            w_shared_gate, routed_gate_weights_fp8, routed_gate_weights_sc,
+            w_shared_up, routed_up_weights_fp8, routed_up_weights_sc,
+            w_shared_down, routed_down_weights_fp8, routed_down_weights_sc,
+            schedule.peer_rank, schedule.peer_token_idx,
+            schedule.num_tokens, schedule.tokens_per_expert,
+            workspace.topk, swiglu_limit, config.fwd_num_comm_sms,
+            config.macrobatch_size, config.minibatch_size, False,
+        )
+        context = MoKRoutedForwardContext(
+            x_routed=(x_fp8_t_routed, x_sc_t_routed),
+            gate_routed=(gate_fp8_routed, gate_sc_routed),
+            up_routed=(up_fp8_routed, up_sc_routed),
+            hidden_routed=(hidden_fp8_t_routed, hidden_sc_t_routed),
+        )
+    else:
+        (x_routed, _gate_shared, gate_routed, _up_shared, up_routed,
+         _hidden_shared, hidden_routed, _y_shared, _y_routed) = dispatch_mlp_swiglu_combine_fwd_bf16(
+            workspace.x_buffer, workspace.x_buffer_ptrs,
+            workspace.combine_buffer, workspace.combine_buffer_ptrs,
+            w_shared_gate, routed_gate_weights,
+            w_shared_up, routed_up_weights,
+            w_shared_down, routed_down_weights,
+            schedule.peer_rank, schedule.peer_token_idx,
+            schedule.num_tokens, schedule.tokens_per_expert,
+            workspace.topk, swiglu_limit, config.fwd_num_comm_sms,
+            config.macrobatch_size, config.minibatch_size, False,
+        )
+        context = MoKRoutedForwardContext(
+            x_routed=x_routed, gate_routed=gate_routed,
+            up_routed=up_routed, hidden_routed=hidden_routed,
+        )
+
+    barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
+                workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
+    output = fwd_epilogue_routed(workspace.combine_buffer, workspace.router_weight_buffer)
+    return output, context
+
+
+def recompute_forward_context_routed(
+    config: MoKConfig,
+    workspace: MoKWorkspace,
+    schedule: MoKSchedule,
+    x: torch.Tensor,
+    routed_gate_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    routed_up_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    swiglu_limit: float | None = None,
+) -> MoKRoutedForwardContext:
+    """Recomputes only the routed intermediates needed by :func:`backward_routed`.
+
+    Lets a caller drop the saved forward context between forward and backward, which is what
+    keeps per-layer MXFP8 context off the memory high-water mark for deep models.
+    """
+    validate_inputs(config, workspace, schedule, x)
+    is_mxfp8 = isinstance(routed_gate_weights, tuple)
+    if is_mxfp8 != isinstance(routed_up_weights, tuple):
+        raise TypeError("routed gate and up weights must use the same precision representation")
+    if is_mxfp8 and (len(routed_gate_weights) != 2 or len(routed_up_weights) != 2):
+        raise ValueError("MXFP8 routed gate and up weights must be data/scale pairs")
+
+    hidden_size = workspace.hidden_size
+    intermediate_size = _routed_intermediate_size(routed_gate_weights)
+    w_shared_gate, w_shared_up, _ = _shared_placeholders(x, hidden_size, intermediate_size)
+
+    workspace.x_buffer.copy_(x)
+    barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
+                workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
+
+    if is_mxfp8:
+        routed_gate_weights_fp8, routed_gate_weights_sc = routed_gate_weights
+        routed_up_weights_fp8, routed_up_weights_sc = routed_up_weights
+        (x_fp8_t_routed, x_sc_t_routed,
+         _gate_shared, gate_fp8_routed, gate_sc_routed,
+         _up_shared, up_fp8_routed, up_sc_routed,
+         _hidden_shared, hidden_fp8_t_routed, hidden_sc_t_routed) = recompute_forward_context_mxfp8(
+            workspace.x_buffer, workspace.x_buffer_ptrs,
+            w_shared_gate, routed_gate_weights_fp8, routed_gate_weights_sc,
+            w_shared_up, routed_up_weights_fp8, routed_up_weights_sc,
+            schedule.peer_rank, schedule.peer_token_idx,
+            schedule.num_tokens, schedule.tokens_per_expert,
+            workspace.topk, swiglu_limit, config.fwd_num_comm_sms,
+            config.macrobatch_size, config.minibatch_size, False,
+        )
+        context = MoKRoutedForwardContext(
+            x_routed=(x_fp8_t_routed, x_sc_t_routed),
+            gate_routed=(gate_fp8_routed, gate_sc_routed),
+            up_routed=(up_fp8_routed, up_sc_routed),
+            hidden_routed=(hidden_fp8_t_routed, hidden_sc_t_routed),
+        )
+    else:
+        (x_routed, _gate_shared, gate_routed, _up_shared, up_routed,
+         _hidden_shared, hidden_routed) = recompute_forward_context_bf16(
+            workspace.x_buffer, workspace.x_buffer_ptrs,
+            w_shared_gate, routed_gate_weights,
+            w_shared_up, routed_up_weights,
+            schedule.peer_rank, schedule.peer_token_idx,
+            schedule.num_tokens, schedule.tokens_per_expert,
+            workspace.topk, swiglu_limit, config.fwd_num_comm_sms,
+            config.macrobatch_size, config.minibatch_size, False,
+        )
+        context = MoKRoutedForwardContext(
+            x_routed=x_routed, gate_routed=gate_routed,
+            up_routed=up_routed, hidden_routed=hidden_routed,
+        )
+
+    barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
+                workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
+    return context
+
+
+def backward_routed(
+    config: MoKConfig,
+    workspace: MoKWorkspace,
+    schedule: MoKSchedule,
+    forward_context: MoKRoutedForwardContext,
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    router_weights: torch.Tensor,
+    routed_gate_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    routed_up_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    routed_down_weights: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    swiglu_limit: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Runs the explicit backward for :func:`forward_routed`.
+
+    Outputs:
+        d_x:                   bfloat16 [num_local_tokens, hidden_size]
+        d_router_weights:      float32 [num_local_tokens, topk]
+        d_routed_gate_weights: bfloat16 [num_local_experts, intermediate_size, hidden_size]
+        d_routed_up_weights:   bfloat16 [num_local_experts, intermediate_size, hidden_size]
+        d_routed_down_weights: bfloat16 [num_local_experts, hidden_size, intermediate_size]
+    """
+    validate_inputs(config, workspace, schedule, x, router_weights, grad_output)
+    if not isinstance(forward_context, MoKRoutedForwardContext):
+        raise TypeError("forward_context must be a MoKRoutedForwardContext")
+    is_mxfp8 = _check_routed_precision(routed_gate_weights, routed_up_weights, routed_down_weights)
+
+    hidden_size = workspace.hidden_size
+    if is_mxfp8:
+        if len(routed_gate_weights) != 4 or len(routed_up_weights) != 4 or len(routed_down_weights) != 2:
+            raise ValueError("invalid MXFP8 routed backward weight representation")
+        intermediate_size = int(routed_gate_weights[0].shape[1])
+    else:
+        intermediate_size = _routed_intermediate_size(routed_gate_weights)
+    w_shared_gate, w_shared_up, w_shared_down = _shared_placeholders(x, hidden_size, intermediate_size)
+    shared_hidden_placeholder, shared_intermediate_placeholder = _shared_activation_placeholders(
+        x, hidden_size, intermediate_size
+    )
+
+    workspace.d_y_buffer.copy_(grad_output)
+    workspace.x_buffer.copy_(x)
+    workspace.router_weight_buffer.copy_(router_weights)
+    barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
+                workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
+
+    if is_mxfp8:
+        routed_gate_fp8, routed_gate_sc, routed_gate_t_fp8, routed_gate_t_sc = routed_gate_weights
+        routed_up_fp8, routed_up_sc, routed_up_t_fp8, routed_up_t_sc = routed_up_weights
+        routed_down_t_fp8, routed_down_t_sc = routed_down_weights
+        x_fp8_t_routed, x_sc_t_routed = forward_context.x_routed
+        gate_fp8_routed, gate_sc_routed = forward_context.gate_routed
+        up_fp8_routed, up_sc_routed = forward_context.up_routed
+        hidden_fp8_t_routed, hidden_sc_t_routed = forward_context.hidden_routed
+        outputs = dispatch_mlp_swiglu_combine_bwd_mxfp8(
+            workspace.d_y_buffer, workspace.d_y_buffer_ptrs,
+            workspace.d_x_routed_buffer, workspace.d_x_routed_buffer_ptrs,
+            workspace.router_weight_buffer, workspace.router_weight_buffer_ptrs,
+            workspace.d_router_weight_buffer, workspace.d_router_weight_buffer_ptrs,
+            w_shared_gate, routed_gate_t_fp8, routed_gate_t_sc,
+            w_shared_up, routed_up_t_fp8, routed_up_t_sc,
+            w_shared_down, routed_down_t_fp8, routed_down_t_sc,
+            x_fp8_t_routed, x_sc_t_routed,
+            shared_intermediate_placeholder, gate_fp8_routed, gate_sc_routed,
+            shared_intermediate_placeholder, up_fp8_routed, up_sc_routed,
+            shared_intermediate_placeholder, hidden_fp8_t_routed, hidden_sc_t_routed,
+            workspace.x_buffer, workspace.x_buffer_ptrs,
+            routed_gate_fp8, routed_gate_sc,
+            routed_up_fp8, routed_up_sc,
+            schedule.peer_rank, schedule.peer_token_idx,
+            schedule.num_tokens, schedule.tokens_per_expert,
+            workspace.topk, swiglu_limit, config.bwd_num_comm_sms,
+            config.macrobatch_size, config.minibatch_size, False,
+        )
+        routed_weight_gradients = (outputs[13], outputs[15], outputs[17])
+    else:
+        outputs = dispatch_mlp_swiglu_combine_bwd_bf16(
+            workspace.d_y_buffer, workspace.d_y_buffer_ptrs,
+            workspace.d_x_routed_buffer, workspace.d_x_routed_buffer_ptrs,
+            workspace.router_weight_buffer, workspace.router_weight_buffer_ptrs,
+            workspace.d_router_weight_buffer, workspace.d_router_weight_buffer_ptrs,
+            w_shared_gate, routed_gate_weights,
+            w_shared_up, routed_up_weights,
+            w_shared_down, routed_down_weights,
+            forward_context.x_routed,
+            shared_intermediate_placeholder, forward_context.gate_routed,
+            shared_intermediate_placeholder, forward_context.up_routed,
+            shared_intermediate_placeholder, forward_context.hidden_routed,
+            workspace.x_buffer, workspace.x_buffer_ptrs,
+            schedule.peer_rank, schedule.peer_token_idx,
+            schedule.num_tokens, schedule.tokens_per_expert,
+            workspace.topk, swiglu_limit, config.bwd_num_comm_sms,
+            config.macrobatch_size, config.minibatch_size, False,
+        )
+        routed_weight_gradients = (outputs[10], outputs[12], outputs[14])
+
+    barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
+                workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
+    d_x = bwd_epilogue_routed(workspace.d_x_routed_buffer, workspace.num_local_tokens)
+    d_router_weights = workspace.d_router_weight_buffer.clone()
+    return (d_x, d_router_weights, *routed_weight_gradients)
 
 
 def recompute_forward_context(

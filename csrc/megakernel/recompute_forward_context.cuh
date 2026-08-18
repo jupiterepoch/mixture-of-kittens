@@ -2,11 +2,11 @@ template <bool IS_CLAMPED>
 static __device__ __forceinline__ void recompute_forward_context_kernel(const globals_recompute_forward_context &g) {
     int cluster_idx = clusterIdx().x;
     const int cta_rank = cluster_ctarank();
-    const int shared_row_blocks = g.x_shared.rows() / config::MLP_Mb;
+    const int shared_row_blocks = g.has_shared ? g.x_shared.rows() / config::MLP_Mb : 0;
     const int minibatch_routed_row_blocks = g.minibatch_size / config::MLP_Mb;
     const int shared_gate_up_tasks = shared_row_blocks * (g.w_shared_gate.rows() / config::MLP_Nb);
     const int minibatch_routed_gate_up_tasks = minibatch_routed_row_blocks * (g.w_routed_gate.rows() / config::MLP_Nb);
-    const int shared_swiglu_tiles = (g.hidden_shared.rows() / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb);
+    const int shared_swiglu_tiles = g.has_shared ? (g.hidden_shared.rows() / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb) : 0;
     const int minibatch_routed_swiglu_tiles = (g.minibatch_size / config::SWIGLU_Mb) * (g.hidden_fp8_routed.cols() / config::SWIGLU_Nb);
     const int shared_swiglu_tasks = (shared_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
     const int minibatch_routed_swiglu_tasks = (minibatch_routed_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
@@ -240,15 +240,19 @@ recompute_forward_context_mxfp8(
     std::optional<float> swiglu_limit,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    bool has_shared
 ) {
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
     const int num_routed_tokens = min(schedule_capacity, macrobatch_size);
     const int hidden_dim = x.size(1);
-    const int intermediate_dim = w_shared_gate.size(0);
+    const int intermediate_dim = w_routed_gate.size(1);
+    const int shared_rows = has_shared ? num_local_tokens : 1;
+    TORCH_CHECK(!has_shared || w_shared_gate.size(0) == intermediate_dim,
+                "MoK requires the shared and routed intermediate sizes to match when has_shared is set");
     const int num_routed_minibatches = (num_routed_tokens + minibatch_size - 1) / minibatch_size;
-    const int shared_row_blocks = num_local_tokens / config::MLP_Mb;
+    const int shared_row_blocks = has_shared ? num_local_tokens / config::MLP_Mb : 0;
     const int routed_row_blocks = num_routed_tokens / config::MLP_Mb;
     const int shared_gate_up_tasks = shared_row_blocks * (w_shared_gate.size(0) / config::MLP_Nb);
     const int routed_gate_up_tasks = routed_row_blocks * (w_routed_gate.size(1) / config::MLP_Nb);
@@ -261,15 +265,15 @@ recompute_forward_context_mxfp8(
     at::Tensor x_sc_routed = at::empty({macrobatch_size / 128, hidden_dim / 128, 32, 16}, x.options().dtype(at::kByte));
     at::Tensor x_fp8_t_routed = at::empty({hidden_dim, macrobatch_size}, x.options().dtype(at::kFloat8_e4m3fn));
     at::Tensor x_sc_t_routed = at::empty({hidden_dim / 128, macrobatch_size / 128, 32, 16}, x.options().dtype(at::kByte));
-    at::Tensor gate_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
+    at::Tensor gate_shared = at::empty({shared_rows, intermediate_dim}, x.options());
     at::Tensor gate_routed = at::empty({macrobatch_size, intermediate_dim}, x.options());
     at::Tensor gate_fp8_routed = at::empty({macrobatch_size, intermediate_dim}, x.options().dtype(at::kFloat8_e4m3fn));
     at::Tensor gate_sc_routed = at::empty({macrobatch_size / 128, intermediate_dim / 128, 32, 16}, x.options().dtype(at::kByte));
-    at::Tensor up_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
+    at::Tensor up_shared = at::empty({shared_rows, intermediate_dim}, x.options());
     at::Tensor up_routed = at::empty({macrobatch_size, intermediate_dim}, x.options());
     at::Tensor up_fp8_routed = at::empty({macrobatch_size, intermediate_dim}, x.options().dtype(at::kFloat8_e4m3fn));
     at::Tensor up_sc_routed = at::empty({macrobatch_size / 128, intermediate_dim / 128, 32, 16}, x.options().dtype(at::kByte));
-    at::Tensor hidden_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
+    at::Tensor hidden_shared = at::empty({shared_rows, intermediate_dim}, x.options());
     at::Tensor hidden_fp8_routed = at::empty({macrobatch_size, intermediate_dim}, x.options().dtype(at::kFloat8_e4m3fn));
     at::Tensor hidden_sc_routed = at::empty({macrobatch_size / 128, intermediate_dim / 128, 32, 16}, x.options().dtype(at::kByte));
     at::Tensor hidden_fp8_t_routed = at::empty({intermediate_dim, macrobatch_size}, x.options().dtype(at::kFloat8_e4m3fn));
@@ -311,6 +315,7 @@ recompute_forward_context_mxfp8(
         .gate_up_tile_ready = kittens::py::tensor_to_gl<index_gl>(gate_up_tile_ready),
         .hidden_row_block_ready = kittens::py::tensor_to_gl<index_gl>(hidden_row_block_ready),
         .x_routed_ready = kittens::py::tensor_to_gl<index_gl>(x_routed_ready),
+        .has_shared = has_shared,
         .topk = topk,
         .swiglu_limit = swiglu_limit.value_or(0.0f),
         .num_comm_sms = num_comm_sms,
@@ -346,16 +351,20 @@ recompute_forward_context_bf16(
     std::optional<float> swiglu_limit,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    bool has_shared
 ) {
     static_assert(!USE_MXFP8);
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
     const int num_routed_tokens = min(schedule_capacity, macrobatch_size);
     const int hidden_dim = x.size(1);
-    const int intermediate_dim = w_shared_gate.size(0);
+    const int intermediate_dim = w_routed_gate.size(1);
+    const int shared_rows = has_shared ? num_local_tokens : 1;
+    TORCH_CHECK(!has_shared || w_shared_gate.size(0) == intermediate_dim,
+                "MoK requires the shared and routed intermediate sizes to match when has_shared is set");
     const int num_routed_minibatches = (num_routed_tokens + minibatch_size - 1) / minibatch_size;
-    const int shared_row_blocks = num_local_tokens / config::MLP_Mb;
+    const int shared_row_blocks = has_shared ? num_local_tokens / config::MLP_Mb : 0;
     const int routed_row_blocks = num_routed_tokens / config::MLP_Mb;
     const int shared_gate_up_tasks = shared_row_blocks * (intermediate_dim / config::MLP_Nb);
     const int routed_gate_up_tasks = routed_row_blocks * (intermediate_dim / config::MLP_Nb);
@@ -365,11 +374,11 @@ recompute_forward_context_bf16(
         x_routed_send_buffer_data[i] = reinterpret_cast<bf16*>(x_ptrs[i]);
 
     at::Tensor x_routed = at::empty({macrobatch_size, hidden_dim}, x.options());
-    at::Tensor gate_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
+    at::Tensor gate_shared = at::empty({shared_rows, intermediate_dim}, x.options());
     at::Tensor gate_routed = at::empty({macrobatch_size, intermediate_dim}, x.options());
-    at::Tensor up_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
+    at::Tensor up_shared = at::empty({shared_rows, intermediate_dim}, x.options());
     at::Tensor up_routed = at::empty({macrobatch_size, intermediate_dim}, x.options());
-    at::Tensor hidden_shared = at::empty({num_local_tokens, intermediate_dim}, x.options());
+    at::Tensor hidden_shared = at::empty({shared_rows, intermediate_dim}, x.options());
     at::Tensor hidden_routed = at::empty({macrobatch_size, intermediate_dim}, x.options());
     at::Tensor x_routed_ready = at::zeros({num_routed_minibatches}, tokens_per_expert.options());
     at::Tensor gate_up_tile_ready = at::zeros({shared_gate_up_tasks + routed_gate_up_tasks}, tokens_per_expert.options());
@@ -408,6 +417,7 @@ recompute_forward_context_bf16(
         .gate_up_tile_ready = kittens::py::tensor_to_gl<index_gl>(gate_up_tile_ready),
         .hidden_row_block_ready = kittens::py::tensor_to_gl<index_gl>(hidden_row_block_ready),
         .x_routed_ready = kittens::py::tensor_to_gl<index_gl>(x_routed_ready),
+        .has_shared = has_shared,
         .topk = topk,
         .swiglu_limit = swiglu_limit.value_or(0.0f),
         .num_comm_sms = num_comm_sms,

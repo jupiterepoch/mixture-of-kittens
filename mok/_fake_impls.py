@@ -88,6 +88,7 @@ def _dispatch_mlp_swiglu_combine_fwd_mxfp8_fake(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor, torch.Tensor,  # x_fp8_t_routed, x_sc_t_routed
     torch.Tensor, torch.Tensor, torch.Tensor,  # gate_shared, gate_fp8_routed, gate_sc_routed
@@ -96,20 +97,21 @@ def _dispatch_mlp_swiglu_combine_fwd_mxfp8_fake(
     torch.Tensor, torch.Tensor,  # y_shared, y_routed
 ]:
     num_local_tokens, hidden_size = x.shape
+    shared_rows = num_local_tokens if has_shared else 1
     intermediate_size = w_shared_gate.shape[0]
     return (
         x.new_empty((hidden_size, macrobatch_size), dtype=torch.float8_e4m3fn),
         x.new_empty((hidden_size // 128, macrobatch_size // 128, 32, 16), dtype=torch.uint8),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size), dtype=torch.float8_e4m3fn),
         x.new_empty((macrobatch_size // 128, intermediate_size // 128, 32, 16), dtype=torch.uint8),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size), dtype=torch.float8_e4m3fn),
         x.new_empty((macrobatch_size // 128, intermediate_size // 128, 32, 16), dtype=torch.uint8),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((intermediate_size, macrobatch_size), dtype=torch.float8_e4m3fn),
         x.new_empty((intermediate_size // 128, macrobatch_size // 128, 32, 16), dtype=torch.uint8),
-        x.new_empty(x.shape),
+        x.new_empty((shared_rows, hidden_size)),
         x.new_empty((macrobatch_size, hidden_size)),
     )
 
@@ -135,6 +137,7 @@ def _dispatch_mlp_swiglu_combine_fwd_bf16_fake(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor, torch.Tensor,
@@ -143,16 +146,17 @@ def _dispatch_mlp_swiglu_combine_fwd_bf16_fake(
     torch.Tensor, torch.Tensor,
 ]:
     num_local_tokens, hidden_size = x.shape
+    shared_rows = num_local_tokens if has_shared else 1
     intermediate_size = w_shared_gate.shape[0]
     return (
         x.new_empty((macrobatch_size, hidden_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size)),
-        x.new_empty(x.shape),
+        x.new_empty((shared_rows, hidden_size)),
         x.new_empty((macrobatch_size, hidden_size)),
     )
 
@@ -176,6 +180,7 @@ def _recompute_forward_context_mxfp8_fake(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor, torch.Tensor,  # x_fp8_t_routed, x_sc_t_routed
     torch.Tensor, torch.Tensor, torch.Tensor,  # gate_shared, gate_fp8_routed, gate_sc_routed
@@ -183,17 +188,18 @@ def _recompute_forward_context_mxfp8_fake(
     torch.Tensor, torch.Tensor, torch.Tensor,  # hidden_shared, hidden_fp8_t_routed, hidden_sc_t_routed
 ]:
     num_local_tokens, hidden_size = x.shape
+    shared_rows = num_local_tokens if has_shared else 1
     intermediate_size = w_shared_gate.shape[0]
     return (
         x.new_empty((hidden_size, macrobatch_size), dtype=torch.float8_e4m3fn),
         x.new_empty((hidden_size // 128, macrobatch_size // 128, 32, 16), dtype=torch.uint8),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size), dtype=torch.float8_e4m3fn),
         x.new_empty((macrobatch_size // 128, intermediate_size // 128, 32, 16), dtype=torch.uint8),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size), dtype=torch.float8_e4m3fn),
         x.new_empty((macrobatch_size // 128, intermediate_size // 128, 32, 16), dtype=torch.uint8),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((intermediate_size, macrobatch_size), dtype=torch.float8_e4m3fn),
         x.new_empty((intermediate_size // 128, macrobatch_size // 128, 32, 16), dtype=torch.uint8),
     )
@@ -216,6 +222,7 @@ def _recompute_forward_context_bf16_fake(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor, torch.Tensor,
@@ -223,14 +230,15 @@ def _recompute_forward_context_bf16_fake(
     torch.Tensor, torch.Tensor,
 ]:
     num_local_tokens, hidden_size = x.shape
+    shared_rows = num_local_tokens if has_shared else 1
     intermediate_size = w_shared_gate.shape[0]
     return (
         x.new_empty((macrobatch_size, hidden_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size)),
-        x.new_empty((num_local_tokens, intermediate_size)),
+        x.new_empty((shared_rows, intermediate_size)),
         x.new_empty((macrobatch_size, intermediate_size)),
     )
 
@@ -280,6 +288,7 @@ def _dispatch_mlp_swiglu_combine_bwd_mxfp8_fake(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor, torch.Tensor,  # d_x_shared, d_x_routed
     torch.Tensor, torch.Tensor, torch.Tensor,  # d_gate_shared, d_gate_fp8_routed, d_gate_sc_routed
@@ -291,18 +300,19 @@ def _dispatch_mlp_swiglu_combine_bwd_mxfp8_fake(
     torch.Tensor, torch.Tensor,  # d_w_shared_down, d_w_routed_down
 ]:
     num_local_tokens, hidden_size = x.shape
+    shared_rows = num_local_tokens if has_shared else 1
     num_local_experts = w_routed_gate.shape[0]
     intermediate_size = w_shared_gate.shape[0]
     return (
-        d_y_buffer.new_empty((num_local_tokens, hidden_size)),
+        d_y_buffer.new_empty((shared_rows, hidden_size)),
         d_y_buffer.new_empty((macrobatch_size, hidden_size)),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
+        d_y_buffer.new_empty((shared_rows, intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, intermediate_size), dtype=torch.float8_e4m3fn),
         d_y_buffer.new_empty((macrobatch_size // 128, intermediate_size // 128, 32, 16), dtype=torch.uint8),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
+        d_y_buffer.new_empty((shared_rows, intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, intermediate_size), dtype=torch.float8_e4m3fn),
         d_y_buffer.new_empty((macrobatch_size // 128, intermediate_size // 128, 32, 16), dtype=torch.uint8),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
+        d_y_buffer.new_empty((shared_rows, intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, hidden_size), dtype=torch.float8_e4m3fn),
         d_y_buffer.new_empty((macrobatch_size // 128, hidden_size // 128, 32, 16), dtype=torch.uint8),
@@ -349,6 +359,7 @@ def _dispatch_mlp_swiglu_combine_bwd_bf16_fake(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor,
@@ -360,16 +371,17 @@ def _dispatch_mlp_swiglu_combine_bwd_bf16_fake(
     torch.Tensor, torch.Tensor,
 ]:
     num_local_tokens, hidden_size = x.shape
+    shared_rows = num_local_tokens if has_shared else 1
     num_local_experts = w_routed_gate.shape[0]
     intermediate_size = w_shared_gate.shape[0]
     return (
-        d_y_buffer.new_empty((num_local_tokens, hidden_size)),
+        d_y_buffer.new_empty((shared_rows, hidden_size)),
         d_y_buffer.new_empty((macrobatch_size, hidden_size)),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
+        d_y_buffer.new_empty((shared_rows, intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, intermediate_size)),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
+        d_y_buffer.new_empty((shared_rows, intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, intermediate_size)),
-        d_y_buffer.new_empty((num_local_tokens, intermediate_size)),
+        d_y_buffer.new_empty((shared_rows, intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, intermediate_size)),
         d_y_buffer.new_empty((macrobatch_size, hidden_size)),
         d_y_buffer.new_empty((intermediate_size, hidden_size)),
@@ -396,3 +408,19 @@ def _bwd_epilogue_fake(
     d_x_routed_buffer: torch.Tensor,
 ) -> torch.Tensor:  # d_x
     return d_x_shared.new_empty(d_x_shared.shape)
+
+
+@torch.library.register_fake("mok::fwd_epilogue_routed")
+def _fwd_epilogue_routed_fake(
+    combine_buffer: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    return combine_buffer.new_empty((topk_weights.shape[0], combine_buffer.shape[1]))
+
+
+@torch.library.register_fake("mok::bwd_epilogue_routed")
+def _bwd_epilogue_routed_fake(
+    d_x_routed_buffer: torch.Tensor,
+    num_local_tokens: int,
+) -> torch.Tensor:
+    return d_x_routed_buffer.new_empty((num_local_tokens, d_x_routed_buffer.shape[1]))

@@ -129,6 +129,7 @@ struct globals_fwd {
     index_gl y_routed_ready;                  // (num_minibatches,) routed down -> dispatch/combine
     index_gl y_routed_done;                   // (num Down CTA output tiles,) combine -> next routed down
 
+    const bool has_shared;
     const int topk;
     const float swiglu_limit;
     const int num_comm_sms;
@@ -137,11 +138,11 @@ struct globals_fwd {
 
     __host__ inline dim3 grid() const {
         const int num_minibatches = (schedule_peer_rank.cols() + minibatch_size - 1) / minibatch_size; // across all macrobatches
-        const int shared_row_blocks = x_shared.rows() / config::MLP_Mb;
+        const int shared_row_blocks = has_shared ? x_shared.rows() / config::MLP_Mb : 0;
         const int minibatch_routed_row_blocks = minibatch_size / config::MLP_Mb;
         const int shared_gate_up_tasks = shared_row_blocks * (w_shared_gate.rows() / config::MLP_Nb);
         const int minibatch_routed_gate_up_tasks = minibatch_routed_row_blocks * (w_routed_gate.rows() / config::MLP_Nb);
-        const int shared_swiglu_tiles = (hidden_shared.rows() / config::SWIGLU_Mb) * (hidden_shared.cols() / config::SWIGLU_Nb);
+        const int shared_swiglu_tiles = has_shared ? (hidden_shared.rows() / config::SWIGLU_Mb) * (hidden_shared.cols() / config::SWIGLU_Nb) : 0;
         const int minibatch_routed_swiglu_tiles = (minibatch_size / config::SWIGLU_Mb) * (hidden_fp8_routed.cols() / config::SWIGLU_Nb);
         const int shared_swiglu_tasks = (shared_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
         const int minibatch_routed_swiglu_tasks = (minibatch_routed_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
@@ -246,6 +247,7 @@ struct globals_bwd {
     index_gl replayed_hidden_ready;                       // (routed row blocks,) replayed swiglu -> wgrad down
     index_gl routed_buffers_done;                         // (num_macrobatches,) current macrobatch -> next macrobatch
 
+    const bool has_shared;
     const int topk;
     const float swiglu_limit;
     const int num_comm_sms;
@@ -256,16 +258,16 @@ struct globals_bwd {
         const int capacity = schedule_peer_rank.cols();
         const int num_minibatches = (capacity + minibatch_size - 1) / minibatch_size; // across all macrobatches
         const int num_macrobatches = (capacity + macrobatch_size - 1) / macrobatch_size;
-        const int shared_row_blocks = d_y_shared.rows() / config::MLP_Mb;
+        const int shared_row_blocks = has_shared ? d_y_shared.rows() / config::MLP_Mb : 0;
         const int minibatch_row_blocks = minibatch_size / config::MLP_Mb;
         const int intermediate_dim_col_blocks = hidden_shared.cols() / config::MLP_Nb;
         const int hidden_dim_col_blocks = d_y_shared.cols() / config::MLP_Nb;
-        const int shared_swiglu_bwd_tiles = (hidden_shared.rows() / config::SWIGLU_Mb) * (hidden_shared.cols() / config::SWIGLU_Nb);
+        const int shared_swiglu_bwd_tiles = has_shared ? (hidden_shared.rows() / config::SWIGLU_Mb) * (hidden_shared.cols() / config::SWIGLU_Nb) : 0;
         const int minibatch_swiglu_tiles = (minibatch_size / config::SWIGLU_Mb) * (hidden_fp8_routed.cols() / config::SWIGLU_Nb);
         const int shared_swiglu_bwd_tasks = (shared_swiglu_bwd_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
         const int minibatch_swiglu_bwd_tasks = (minibatch_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
         const int minibatch_swiglu_fwd_tasks = (minibatch_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
-        const int shared_tasks = shared_row_blocks * intermediate_dim_col_blocks + shared_swiglu_bwd_tasks + shared_row_blocks * hidden_dim_col_blocks + 3 * intermediate_dim_col_blocks * hidden_dim_col_blocks;
+        const int shared_tasks = shared_row_blocks * intermediate_dim_col_blocks + shared_swiglu_bwd_tasks + shared_row_blocks * hidden_dim_col_blocks + (has_shared ? 3 * intermediate_dim_col_blocks * hidden_dim_col_blocks : 0);
         const int minibatch_bwd_tasks = minibatch_row_blocks * intermediate_dim_col_blocks + minibatch_swiglu_bwd_tasks + minibatch_row_blocks * hidden_dim_col_blocks;
         const int minibatch_replay_tasks = 2 * minibatch_row_blocks * intermediate_dim_col_blocks + minibatch_swiglu_fwd_tasks;
         const int num_replay_minibatches = (num_macrobatches - 1) * (macrobatch_size / minibatch_size);
@@ -317,6 +319,7 @@ struct globals_recompute_forward_context {
     index_gl hidden_row_block_ready;          // (shared_row_blocks + routed_row_blocks,)
     index_gl x_routed_ready;                  // (num_minibatches,)
 
+    const bool has_shared;
     const int topk;
     const float swiglu_limit;
     const int num_comm_sms;
@@ -326,11 +329,11 @@ struct globals_recompute_forward_context {
     __host__ inline dim3 grid() const {
         const int routed_capacity = min(schedule_peer_rank.cols(), macrobatch_size);
         const int num_minibatches = (routed_capacity + minibatch_size - 1) / minibatch_size;
-        const int shared_row_blocks = x_shared.rows() / config::MLP_Mb;
+        const int shared_row_blocks = has_shared ? x_shared.rows() / config::MLP_Mb : 0;
         const int minibatch_routed_row_blocks = minibatch_size / config::MLP_Mb;
         const int shared_gate_up_tasks = shared_row_blocks * (w_shared_gate.rows() / config::MLP_Nb);
         const int minibatch_routed_gate_up_tasks = minibatch_routed_row_blocks * (w_routed_gate.rows() / config::MLP_Nb);
-        const int shared_swiglu_tiles = (hidden_shared.rows() / config::SWIGLU_Mb) * (hidden_shared.cols() / config::SWIGLU_Nb);
+        const int shared_swiglu_tiles = has_shared ? (hidden_shared.rows() / config::SWIGLU_Mb) * (hidden_shared.cols() / config::SWIGLU_Nb) : 0;
         const int minibatch_routed_swiglu_tiles = (minibatch_size / config::SWIGLU_Mb) * (hidden_fp8_routed.cols() / config::SWIGLU_Nb);
         const int shared_swiglu_tasks = (shared_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);
         const int minibatch_routed_swiglu_tasks = (minibatch_routed_swiglu_tiles + config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_FWD_PIPE_DEPTH);

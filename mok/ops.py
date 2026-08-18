@@ -221,6 +221,7 @@ def dispatch_mlp_swiglu_combine_fwd_mxfp8(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -310,6 +311,7 @@ def dispatch_mlp_swiglu_combine_fwd_mxfp8(
     if w_shared_gate.ndim != 2:
         raise ValueError("w_shared_gate must have shape (intermediate_size, hidden_size)")
     intermediate_size = w_shared_gate.shape[0]
+    shared_rows = num_local_tokens if has_shared else 1
     if intermediate_size <= 0 or intermediate_size % 256 != 0:
         raise ValueError("intermediate_size must be positive and divisible by 256")
     if w_routed_gate.ndim != 3 or w_routed_gate.shape[0] <= 0:
@@ -370,7 +372,7 @@ def dispatch_mlp_swiglu_combine_fwd_mxfp8(
         w_shared_up, w_routed_up, w_routed_up_sc,
         w_shared_down, w_routed_down, w_routed_down_sc,
         schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size,
+        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size, has_shared,
     )
 
 
@@ -395,6 +397,7 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -450,6 +453,7 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
     if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != hidden_size:
         raise ValueError("w_shared_gate must have shape (intermediate_size, hidden_size)")
     intermediate_size = w_shared_gate.shape[0]
+    shared_rows = num_local_tokens if has_shared else 1
     if intermediate_size <= 0 or intermediate_size % 256 != 0:
         raise ValueError("intermediate_size must be positive and divisible by 256")
     if w_routed_gate.ndim != 3 or w_routed_gate.shape[0] <= 0:
@@ -516,7 +520,7 @@ def dispatch_mlp_swiglu_combine_fwd_bf16(
         w_shared_gate, w_routed_gate, w_shared_up, w_routed_up,
         w_shared_down, w_routed_down,
         schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size,
+        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size, has_shared,
     )
 
 
@@ -539,6 +543,7 @@ def recompute_forward_context_mxfp8(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -611,6 +616,7 @@ def recompute_forward_context_mxfp8(
     if w_shared_gate.ndim != 2:
         raise ValueError("w_shared_gate must have shape (intermediate_size, hidden_size)")
     intermediate_size = w_shared_gate.shape[0]
+    shared_rows = num_local_tokens if has_shared else 1
     if intermediate_size <= 0 or intermediate_size % 256 != 0:
         raise ValueError("intermediate_size must be positive and divisible by 256")
     if w_routed_gate.ndim != 3 or w_routed_gate.shape[0] <= 0:
@@ -661,7 +667,7 @@ def recompute_forward_context_mxfp8(
         w_shared_gate, w_routed_gate, w_routed_gate_sc,
         w_shared_up, w_routed_up, w_routed_up_sc,
         schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size,
+        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size, has_shared,
     )
 
 
@@ -682,6 +688,7 @@ def recompute_forward_context_bf16(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -729,6 +736,7 @@ def recompute_forward_context_bf16(
     if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != hidden_size:
         raise ValueError("w_shared_gate must have shape (intermediate_size, hidden_size)")
     intermediate_size = w_shared_gate.shape[0]
+    shared_rows = num_local_tokens if has_shared else 1
     if intermediate_size <= 0 or intermediate_size % 256 != 0:
         raise ValueError("intermediate_size must be positive and divisible by 256")
     if w_routed_gate.ndim != 3 or w_routed_gate.shape[0] <= 0:
@@ -778,7 +786,7 @@ def recompute_forward_context_bf16(
         x, x_ptrs,
         w_shared_gate, w_routed_gate, w_shared_up, w_routed_up,
         schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size,
+        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size, has_shared,
     )
 
 
@@ -833,6 +841,7 @@ def dispatch_mlp_swiglu_combine_bwd_mxfp8(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -964,6 +973,7 @@ def dispatch_mlp_swiglu_combine_bwd_mxfp8(
     if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != hidden_size:
         raise ValueError("w_shared_gate must have shape (intermediate_size, hidden_size)")
     intermediate_size = w_shared_gate.shape[0]
+    shared_rows = num_local_tokens if has_shared else 1
     if intermediate_size <= 0 or intermediate_size % 256 != 0:
         raise ValueError("intermediate_size must be positive and divisible by 256")
     if w_routed_gate.ndim != 3 or w_routed_gate.shape[0] <= 0:
@@ -993,13 +1003,13 @@ def dispatch_mlp_swiglu_combine_bwd_mxfp8(
         ("w_routed_down_T_sc", w_routed_down_T_sc, e_i_h_sc),
         ("x_fp8_t_routed", x_fp8_t_routed, (hidden_size, macrobatch_size)),
         ("x_sc_t_routed", x_sc_t_routed, h_mb_sc),
-        ("gate_shared", gate_shared, (num_local_tokens, intermediate_size)),
+        ("gate_shared", gate_shared, (shared_rows, intermediate_size)),
         ("gate_fp8_routed", gate_fp8_routed, (macrobatch_size, intermediate_size)),
         ("gate_sc_routed", gate_sc_routed, mb_i_sc),
-        ("up_shared", up_shared, (num_local_tokens, intermediate_size)),
+        ("up_shared", up_shared, (shared_rows, intermediate_size)),
         ("up_fp8_routed", up_fp8_routed, (macrobatch_size, intermediate_size)),
         ("up_sc_routed", up_sc_routed, mb_i_sc),
-        ("hidden_shared", hidden_shared, (num_local_tokens, intermediate_size)),
+        ("hidden_shared", hidden_shared, (shared_rows, intermediate_size)),
         ("hidden_fp8_t_routed", hidden_fp8_t_routed, (intermediate_size, macrobatch_size)),
         ("hidden_sc_t_routed", hidden_sc_t_routed, i_mb_sc),
         ("w_routed_gate", w_routed_gate,
@@ -1072,7 +1082,7 @@ def dispatch_mlp_swiglu_combine_bwd_mxfp8(
         hidden_shared, hidden_fp8_t_routed, hidden_sc_t_routed,
         x, x_ptrs, w_routed_gate, w_routed_gate_sc, w_routed_up, w_routed_up_sc,
         schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size,
+        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size, has_shared,
     )
 
 
@@ -1113,6 +1123,7 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
     num_comm_sms: int,
     macrobatch_size: int,
     minibatch_size: int,
+    has_shared: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1193,6 +1204,7 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
     if w_shared_gate.ndim != 2 or w_shared_gate.shape[1] != hidden_size:
         raise ValueError("w_shared_gate must have shape (intermediate_size, hidden_size)")
     intermediate_size = w_shared_gate.shape[0]
+    shared_rows = num_local_tokens if has_shared else 1
     if intermediate_size <= 0 or intermediate_size % 256 != 0:
         raise ValueError("intermediate_size must be positive and divisible by 256")
     if w_routed_gate.ndim != 3 or w_routed_gate.shape[0] <= 0:
@@ -1243,11 +1255,11 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
         ("w_shared_down", w_shared_down, (hidden_size, intermediate_size)),
         ("w_routed_down", w_routed_down, (num_local_experts, hidden_size, intermediate_size)),
         ("x_routed", x_routed, (macrobatch_size, hidden_size)),
-        ("gate_shared", gate_shared, (num_local_tokens, intermediate_size)),
+        ("gate_shared", gate_shared, (shared_rows, intermediate_size)),
         ("gate_routed", gate_routed, (macrobatch_size, intermediate_size)),
-        ("up_shared", up_shared, (num_local_tokens, intermediate_size)),
+        ("up_shared", up_shared, (shared_rows, intermediate_size)),
         ("up_routed", up_routed, (macrobatch_size, intermediate_size)),
-        ("hidden_shared", hidden_shared, (num_local_tokens, intermediate_size)),
+        ("hidden_shared", hidden_shared, (shared_rows, intermediate_size)),
         ("hidden_routed", hidden_routed, (macrobatch_size, intermediate_size)),
         ("schedule_peer_token_idx", schedule_peer_token_idx, (schedule_capacity,)),
         ("num_tokens", num_tokens, (1,)),
@@ -1272,7 +1284,7 @@ def dispatch_mlp_swiglu_combine_bwd_bf16(
         hidden_shared, hidden_routed,
         x, x_ptrs,
         schedule_peer_rank, schedule_peer_token_idx, num_tokens, tokens_per_expert,
-        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size,
+        topk, swiglu_limit, num_comm_sms, macrobatch_size, minibatch_size, has_shared,
     )
 
 
@@ -1313,6 +1325,31 @@ def fwd_epilogue(
     return _C.fwd_epilogue(y_shared, combine_buffer, topk_weights)
 
 
+@torch.library.custom_op("mok::fwd_epilogue_routed", mutates_args=())
+def fwd_epilogue_routed(
+    combine_buffer: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Combines router-weighted routed expert outputs without a shared expert."""
+    if topk_weights.ndim != 2:
+        raise ValueError("topk_weights must have shape (num_local_tokens, topk)")
+    num_local_tokens, topk = topk_weights.shape
+    if num_local_tokens < 512 or num_local_tokens % 256 != 0:
+        raise ValueError("num_local_tokens must be at least 512 and divisible by 256")
+    if not 0 < topk <= 255:
+        raise ValueError("topk must be in [1, 255]")
+    if combine_buffer.ndim != 2:
+        raise ValueError("combine_buffer must have shape (num_local_tokens * topk, hidden_size)")
+    hidden_size = combine_buffer.shape[1]
+    if hidden_size <= 0 or hidden_size % 256 != 0:
+        raise ValueError("hidden_size must be positive and divisible by 256")
+    if tuple(combine_buffer.shape) != (num_local_tokens * topk, hidden_size):
+        raise ValueError("combine_buffer must have shape (num_local_tokens * topk, hidden_size)")
+    if combine_buffer.device != topk_weights.device:
+        raise ValueError("all tensors must be on the same CUDA device")
+    return _C.fwd_epilogue_routed(combine_buffer, topk_weights)
+
+
 @torch.library.custom_op("mok::bwd_epilogue", mutates_args=())
 def bwd_epilogue(
     d_x_shared: torch.Tensor,
@@ -1347,3 +1384,21 @@ def bwd_epilogue(
                          "(num_local_tokens * topk, hidden_size)")
 
     return _C.bwd_epilogue(d_x_shared, d_x_routed_buffer)
+
+
+@torch.library.custom_op("mok::bwd_epilogue_routed", mutates_args=())
+def bwd_epilogue_routed(
+    d_x_routed_buffer: torch.Tensor,
+    num_local_tokens: int,
+) -> torch.Tensor:
+    """Combines routed input gradients without a shared-expert gradient."""
+    if type(num_local_tokens) is not int or num_local_tokens < 512 or num_local_tokens % 256 != 0:
+        raise ValueError("num_local_tokens must be an integer at least 512 and divisible by 256")
+    if d_x_routed_buffer.ndim != 2:
+        raise ValueError("d_x_routed_buffer must have shape (num_local_tokens * topk, hidden_size)")
+    num_routes, hidden_size = d_x_routed_buffer.shape
+    if hidden_size <= 0 or hidden_size % 256 != 0:
+        raise ValueError("hidden_size must be positive and divisible by 256")
+    if num_routes % num_local_tokens != 0 or not 0 < num_routes // num_local_tokens <= 255:
+        raise ValueError("d_x_routed_buffer must have shape (num_local_tokens * topk, hidden_size)")
+    return _C.bwd_epilogue_routed(d_x_routed_buffer, num_local_tokens)

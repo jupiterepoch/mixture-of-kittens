@@ -29,6 +29,230 @@ RESULT_NAMES = (
     "d_w_shared_down",
 )
 
+ROUTED_RESULT_NAMES = RESULT_NAMES[:6]
+
+
+def test_qwen_full_bf16_smoke(context: tuple[int, int, torch.device]) -> None:
+    """Checks whether the baseline shared+routed backward supports Qwen geometry."""
+    rank, world_size, device = context
+    num_local_experts = 8
+    inputs = generate_inputs(rank, device, world_size * num_local_experts, num_local_experts, 8, 512, 2048, 512)
+    (
+        x,
+        topk_experts,
+        router_weights,
+        w_shared_gate,
+        w_shared_up,
+        w_shared_down,
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+        d_output,
+    ) = inputs
+    config = functional.MoKConfig(schedule_capacity_multiplier=1.5)
+    workspace = get_workspace(
+        config,
+        dist.group.WORLD,
+        device=device,
+        num_local_tokens=512,
+        hidden_size=2048,
+        topk=8,
+    )
+    schedule = functional.build_schedule(workspace, config, topk_experts, num_local_experts=num_local_experts)
+    output, forward_context = functional.forward(
+        config,
+        workspace,
+        schedule,
+        x,
+        router_weights,
+        w_shared_gate,
+        w_shared_up,
+        w_shared_down,
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+    )
+    gradients = functional.backward(
+        config,
+        workspace,
+        schedule,
+        forward_context,
+        d_output,
+        x,
+        router_weights,
+        w_shared_gate,
+        w_shared_up,
+        w_shared_down,
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+    )
+    assert output.shape == x.shape
+    assert gradients[0].shape == x.shape
+
+
+def test_qwen_routed_only_bf16(context: tuple[int, int, torch.device]) -> None:
+    """Checks routed-only forward/backward at Qwen's exact local geometry."""
+    rank, world_size, device = context
+    num_local_experts = 8
+    num_experts = world_size * num_local_experts
+    hidden_dim, intermediate_dim, topk, num_local_tokens = 2048, 512, 8, 512
+    inputs = generate_inputs(
+        rank,
+        device,
+        num_experts,
+        num_local_experts,
+        topk,
+        num_local_tokens,
+        hidden_dim,
+        intermediate_dim,
+    )
+    (
+        x,
+        topk_experts,
+        router_weights,
+        w_shared_gate,
+        w_shared_up,
+        w_shared_down,
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+        d_output,
+    ) = inputs
+    reference = run_reference_bf16(
+        x,
+        topk_experts,
+        router_weights,
+        torch.zeros_like(w_shared_gate),
+        torch.zeros_like(w_shared_up),
+        torch.zeros_like(w_shared_down),
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+        d_output,
+    )[:6]
+
+    config = functional.MoKConfig(schedule_capacity_multiplier=1.5)
+    workspace = get_workspace(
+        config,
+        dist.group.WORLD,
+        device=device,
+        num_local_tokens=num_local_tokens,
+        hidden_size=hidden_dim,
+        topk=topk,
+    )
+    schedule = functional.build_schedule(
+        workspace,
+        config,
+        topk_experts,
+        num_local_experts=num_local_experts,
+    )
+    output, forward_context = functional.forward_routed(
+        config,
+        workspace,
+        schedule,
+        x,
+        router_weights,
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+    )
+    gradients = functional.backward_routed(
+        config,
+        workspace,
+        schedule,
+        forward_context,
+        d_output,
+        x,
+        router_weights,
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+    )
+    actual = (output, *gradients)
+    for name, expected, result in zip(ROUTED_RESULT_NAMES, reference, actual, strict=True):
+        check_correctness(
+            f"Qwen routed-only BF16/{name}",
+            expected,
+            result,
+            BF16_TOLERANCE,
+            print_stats=rank == 0,
+        )
+
+
+def test_qwen_routed_only_mxfp8(context: tuple[int, int, torch.device]) -> None:
+    """Checks the production-precision routed path at Qwen's local geometry."""
+    rank, world_size, device = context
+    num_local_experts = 8
+    inputs = generate_inputs(rank, device, world_size * num_local_experts, num_local_experts, 8, 512, 2048, 512)
+    (
+        x,
+        topk_experts,
+        router_weights,
+        w_shared_gate,
+        w_shared_up,
+        w_shared_down,
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+        d_output,
+    ) = inputs
+    reference = run_reference_bf16(
+        x,
+        topk_experts,
+        router_weights,
+        torch.zeros_like(w_shared_gate),
+        torch.zeros_like(w_shared_up),
+        torch.zeros_like(w_shared_down),
+        w_routed_gate,
+        w_routed_up,
+        w_routed_down,
+        d_output,
+    )[:6]
+    config = functional.MoKConfig(schedule_capacity_multiplier=1.5)
+    workspace = get_workspace(
+        config,
+        dist.group.WORLD,
+        device=device,
+        num_local_tokens=512,
+        hidden_size=2048,
+        topk=8,
+    )
+    schedule = functional.build_schedule(workspace, config, topk_experts, num_local_experts=num_local_experts)
+    gate_fp8, gate_sc, gate_t_fp8, gate_t_sc = mxfp8_quantize(w_routed_gate, True, True)
+    up_fp8, up_sc, up_t_fp8, up_t_sc = mxfp8_quantize(w_routed_up, True, True)
+    down_fp8, down_sc, down_t_fp8, down_t_sc = mxfp8_quantize(w_routed_down, True, True)
+    output, forward_context = functional.forward_routed(
+        config,
+        workspace,
+        schedule,
+        x,
+        router_weights,
+        (gate_fp8, gate_sc),
+        (up_fp8, up_sc),
+        (down_fp8, down_sc),
+    )
+    gradients = functional.backward_routed(
+        config,
+        workspace,
+        schedule,
+        forward_context,
+        d_output,
+        x,
+        router_weights,
+        (gate_fp8, gate_sc, gate_t_fp8, gate_t_sc),
+        (up_fp8, up_sc, up_t_fp8, up_t_sc),
+        (down_t_fp8, down_t_sc),
+    )
+    for name, expected, result in zip(ROUTED_RESULT_NAMES, reference, (output, *gradients), strict=True):
+        check_correctness(
+            f"Qwen routed-only MXFP8/{name}",
+            expected,
+            result,
+            MXFP8_TOLERANCE,
+            print_stats=rank == 0,
+        )
+
 
 def test_e2e_bf16(context: tuple[int, int, torch.device]) -> None:
     rank, world_size, device = context

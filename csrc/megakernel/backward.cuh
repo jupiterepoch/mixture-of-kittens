@@ -7,12 +7,12 @@ static __device__ __forceinline__ void dispatch_mlp_swiglu_combine_bwd_kernel(co
     int cluster_idx = clusterIdx().x;
     const int cta_rank = cluster_ctarank();
 
-    const int shared_row_blocks = g.d_y_shared.rows() / config::MLP_Mb;
+    const int shared_row_blocks = g.has_shared ? g.d_y_shared.rows() / config::MLP_Mb : 0;
     const int shared_dgrad_down_tasks = shared_row_blocks * intermediate_dim_col_blocks;
-    const int shared_swiglu_bwd_tiles = (g.hidden_shared.rows() / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb);
+    const int shared_swiglu_bwd_tiles = g.has_shared ? (g.hidden_shared.rows() / config::SWIGLU_Mb) * (g.hidden_shared.cols() / config::SWIGLU_Nb) : 0;
     const int shared_swiglu_bwd_tasks = (shared_swiglu_bwd_tiles + config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH - 1) / (config::CLUSTER_SIZE * config::SWIGLU_BWD_PIPE_DEPTH);
     const int shared_dgrad_gate_up_tasks = shared_row_blocks * hidden_dim_col_blocks;
-    const int shared_wgrad_tasks = intermediate_dim_col_blocks * hidden_dim_col_blocks; // per weight matrix
+    const int shared_wgrad_tasks = g.has_shared ? intermediate_dim_col_blocks * hidden_dim_col_blocks : 0; // per weight matrix
     const int shared_tasks = shared_dgrad_down_tasks + shared_swiglu_bwd_tasks + shared_dgrad_gate_up_tasks + 3 * shared_wgrad_tasks;
 
     const int minibatch_routed_row_blocks = g.minibatch_size / config::MLP_Mb;
@@ -499,16 +499,20 @@ dispatch_mlp_swiglu_combine_bwd_mxfp8(
     std::optional<float> swiglu_limit,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    bool has_shared
 ) {
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
     const int hidden_dim = x.size(1);
-    const int intermediate_dim = w_shared_gate.size(0);
+    const int intermediate_dim = w_routed_gate.size(1);
+    const int shared_rows = has_shared ? num_local_tokens : 1;
+    TORCH_CHECK(!has_shared || w_shared_gate.size(0) == intermediate_dim,
+                "MoK requires the shared and routed intermediate sizes to match when has_shared is set");
     const int num_local_experts = w_routed_gate.size(0);
     const int num_global_minibatches = (schedule_capacity + minibatch_size - 1) / minibatch_size;
     const int num_macrobatches = (schedule_capacity + macrobatch_size - 1) / macrobatch_size;
-    const int shared_row_blocks = num_local_tokens / config::MLP_Mb;
+    const int shared_row_blocks = has_shared ? num_local_tokens / config::MLP_Mb : 0;
     const int routed_row_blocks = schedule_capacity / config::MLP_Mb;
     const int intermediate_dim_col_blocks = intermediate_dim / config::MLP_Nb;
 
@@ -540,7 +544,7 @@ dispatch_mlp_swiglu_combine_bwd_mxfp8(
     at::Tensor d_y_sc_routed = at::empty({macrobatch_size / 128, hidden_dim / 128, 32, 16}, d_y_buffer.options().dtype(at::kByte));
     at::Tensor d_y_fp8_t_routed = at::empty({hidden_dim, macrobatch_size}, d_y_buffer.options().dtype(at::kFloat8_e4m3fn));
     at::Tensor d_y_sc_t_routed = at::empty({hidden_dim / 128, macrobatch_size / 128, 32, 16}, d_y_buffer.options().dtype(at::kByte));
-    at::Tensor d_hidden_shared = at::empty({num_local_tokens, intermediate_dim}, d_y_buffer.options());
+    at::Tensor d_hidden_shared = at::empty({shared_rows, intermediate_dim}, d_y_buffer.options());
     at::Tensor d_hidden_routed = at::empty({macrobatch_size, intermediate_dim}, d_y_buffer.options());
     at::Tensor d_gate_shared = at::empty_like(d_hidden_shared);
     at::Tensor d_gate_fp8_routed = at::empty({macrobatch_size, intermediate_dim}, d_y_buffer.options().dtype(at::kFloat8_e4m3fn));
@@ -552,7 +556,7 @@ dispatch_mlp_swiglu_combine_bwd_mxfp8(
     at::Tensor d_up_fp8_t_routed = at::empty_like(d_gate_fp8_t_routed);
     at::Tensor d_up_sc_t_routed = at::empty_like(d_gate_sc_t_routed);
     at::Tensor d_up_shared = at::empty_like(d_hidden_shared);
-    at::Tensor d_x_shared = at::empty({num_local_tokens, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_x_shared = at::empty({shared_rows, hidden_dim}, d_y_buffer.options());
     at::Tensor d_x_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
     at::Tensor d_w_shared_gate = at::empty({intermediate_dim, hidden_dim}, d_y_buffer.options());
     at::Tensor d_w_routed_gate = at::empty({num_local_experts, intermediate_dim, hidden_dim}, d_y_buffer.options());
@@ -649,6 +653,7 @@ dispatch_mlp_swiglu_combine_bwd_mxfp8(
         .replayed_gate_up_ready = kittens::py::tensor_to_gl<index_gl>(replayed_gate_up_ready),
         .replayed_hidden_ready = kittens::py::tensor_to_gl<index_gl>(replayed_hidden_ready),
         .routed_buffers_done = kittens::py::tensor_to_gl<index_gl>(routed_buffers_done),
+        .has_shared = has_shared,
         .topk = topk,
         .swiglu_limit = swiglu_limit.value_or(0.0f),
         .num_comm_sms = num_comm_sms,
@@ -713,17 +718,21 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
     std::optional<float> swiglu_limit,
     int num_comm_sms,
     int macrobatch_size,
-    int minibatch_size
+    int minibatch_size,
+    bool has_shared
 ) {
     static_assert(!USE_MXFP8);
     const int num_local_tokens = x.size(0);
     const int schedule_capacity = schedule_peer_rank.size(0);
     const int hidden_dim = x.size(1);
-    const int intermediate_dim = w_shared_gate.size(0);
+    const int intermediate_dim = w_routed_gate.size(1);
+    const int shared_rows = has_shared ? num_local_tokens : 1;
+    TORCH_CHECK(!has_shared || w_shared_gate.size(0) == intermediate_dim,
+                "MoK requires the shared and routed intermediate sizes to match when has_shared is set");
     const int num_local_experts = w_routed_gate.size(0);
     const int num_global_minibatches = (schedule_capacity + minibatch_size - 1) / minibatch_size;
     const int num_macrobatches = (schedule_capacity + macrobatch_size - 1) / macrobatch_size;
-    const int shared_row_blocks = num_local_tokens / config::MLP_Mb;
+    const int shared_row_blocks = has_shared ? num_local_tokens / config::MLP_Mb : 0;
     const int routed_row_blocks = schedule_capacity / config::MLP_Mb;
     const int intermediate_dim_col_blocks = intermediate_dim / config::MLP_Nb;
 
@@ -743,13 +752,13 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
     at::Tensor router_weights = at::empty({macrobatch_size}, router_weight_buffer.options());
     at::Tensor d_router_weight_partials = at::empty({macrobatch_size, intermediate_dim / config::SWIGLU_Nb}, router_weight_buffer.options());
     at::Tensor d_y_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
-    at::Tensor d_hidden_shared = at::empty({num_local_tokens, intermediate_dim}, d_y_buffer.options());
+    at::Tensor d_hidden_shared = at::empty({shared_rows, intermediate_dim}, d_y_buffer.options());
     at::Tensor d_hidden_routed = at::empty({macrobatch_size, intermediate_dim}, d_y_buffer.options());
     at::Tensor d_gate_shared = at::empty_like(d_hidden_shared);
     at::Tensor d_gate_routed = at::empty_like(d_hidden_routed);
     at::Tensor d_up_shared = at::empty_like(d_hidden_shared);
     at::Tensor d_up_routed = at::empty_like(d_hidden_routed);
-    at::Tensor d_x_shared = at::empty({num_local_tokens, hidden_dim}, d_y_buffer.options());
+    at::Tensor d_x_shared = at::empty({shared_rows, hidden_dim}, d_y_buffer.options());
     at::Tensor d_x_routed = at::empty({macrobatch_size, hidden_dim}, d_y_buffer.options());
     at::Tensor d_w_shared_gate = at::empty({intermediate_dim, hidden_dim}, d_y_buffer.options());
     at::Tensor d_w_routed_gate = at::empty(w_routed_gate.sizes(), w_routed_gate.options());
@@ -845,6 +854,7 @@ dispatch_mlp_swiglu_combine_bwd_bf16(
         .replayed_gate_up_ready = kittens::py::tensor_to_gl<index_gl>(replayed_gate_up_ready),
         .replayed_hidden_ready = kittens::py::tensor_to_gl<index_gl>(replayed_hidden_ready),
         .routed_buffers_done = kittens::py::tensor_to_gl<index_gl>(routed_buffers_done),
+        .has_shared = has_shared,
         .topk = topk,
         .swiglu_limit = swiglu_limit.value_or(0.0f),
         .num_comm_sms = num_comm_sms,

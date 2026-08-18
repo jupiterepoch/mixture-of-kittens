@@ -10,11 +10,13 @@ from mok.ops import (
     all_gather_top_experts,
     barrier_all,
     bwd_epilogue,
+    bwd_epilogue_routed,
     dispatch_mlp_swiglu_combine_bwd_mxfp8,
     dispatch_mlp_swiglu_combine_bwd_bf16,
     dispatch_mlp_swiglu_combine_fwd_mxfp8,
     dispatch_mlp_swiglu_combine_fwd_bf16,
     fwd_epilogue,
+    fwd_epilogue_routed,
     mxfp8_quantize,
     recompute_forward_context_mxfp8,
     recompute_forward_context_bf16,
@@ -2434,3 +2436,50 @@ def test_bwd_epilogue(context: tuple[int, int, torch.device]) -> None:
             pass
         else:
             raise AssertionError(f"{failure_name} should have failed")
+
+
+def test_qwen_routed_only_epilogues(context: tuple[int, int, torch.device]) -> None:
+    """Covers the exact Qwen3.5-35B routed epilogue contract."""
+    rank, _, device = context
+    generator = torch.Generator(device=device).manual_seed(1234 + rank)
+    num_local_tokens, hidden_size, topk = 512, 2048, 8
+    combine_buffer = torch.randn(
+        num_local_tokens * topk,
+        hidden_size,
+        dtype=torch.bfloat16,
+        device=device,
+        generator=generator,
+    )
+    topk_weights = torch.softmax(
+        torch.randn(
+            num_local_tokens,
+            topk,
+            dtype=torch.float32,
+            device=device,
+            generator=generator,
+        ),
+        dim=-1,
+    )
+
+    forward_actual = fwd_epilogue_routed(combine_buffer, topk_weights)
+    forward_reference = (
+        combine_buffer.float().view(num_local_tokens, topk, hidden_size)
+        * topk_weights.unsqueeze(-1)
+    ).sum(dim=1).to(torch.bfloat16)
+    check_correctness(
+        "Qwen routed-only forward epilogue",
+        forward_reference,
+        forward_actual,
+        BF16_TOLERANCE,
+        print_stats=rank == 0,
+    )
+
+    backward_actual = bwd_epilogue_routed(combine_buffer, num_local_tokens)
+    backward_reference = combine_buffer.view(num_local_tokens, topk, hidden_size).sum(dim=1)
+    check_correctness(
+        "Qwen routed-only backward epilogue",
+        backward_reference,
+        backward_actual,
+        BF16_TOLERANCE,
+        print_stats=rank == 0,
+    )
